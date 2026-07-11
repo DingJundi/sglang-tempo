@@ -1065,6 +1065,82 @@ class FlushCacheReqOutput(BaseReq):
 
 
 @dataclass
+class ExportKVSnapshotReqInput(BaseReq):
+    """TEMPO phase 5.2: export a collective KV cache snapshot.
+
+    At a ``pause_generation(mode=suspend)`` quiescent point, capture a durable KV
+    snapshot of running requests (per-rid view + merged slot union) to local/shared
+    files. Large KV tensors are **not** inlined over HTTP/ZMQ (see phase-5 plan 0.7).
+    """
+
+    # Empty string -> server generates a UUID.
+    snapshot_id: str = ""
+    # Empty list -> export all running requests; otherwise filter by rid.
+    export_rids: List[str] = field(default_factory=list)
+    # P0: export only tokens within kv_committed_len; skip uncommitted chunked pages.
+    include_unfinished_page: bool = False
+    format_version: int = 1
+    # None -> server default temporary directory.
+    artifact_dir: Optional[str] = None
+
+
+@dataclass
+class ExportKVSnapshotReqOutput(BaseReq):
+    success: bool
+    message: str = ""
+    snapshot_id: str = ""
+    dp_rank: int = 0
+    tp_rank: int = 0
+    pp_rank: int = 0
+    compat: Dict[str, Any] = field(default_factory=dict)
+    # header_json / kv_shard_path / views_dir
+    artifact_paths: Dict[str, str] = field(default_factory=dict)
+    # rid -> {view_path, num_tokens, kv_committed_len}
+    per_rid_view: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    skipped_rids: List[str] = field(default_factory=list)
+    stats: Dict[str, Any] = field(default_factory=dict)
+    errors: List[Dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class ImportKVSnapshotReqInput(BaseReq):
+    """TEMPO phase 5.3: partial import of a snapshot subset into the GPU KV pool.
+
+    Carries snapshot_ref (paths/metadata), selected_rids, and policy only. KV tensors
+    are read from ``kv_shard.bin`` on disk, staged on CPU, then loaded H2D; not inlined
+    over HTTP/ZMQ (see phase-5 plan section 0.7).
+    """
+
+    # snapshot_ref returned by export (artifact paths and compat metadata).
+    snapshot_ref: Dict[str, Any] = field(default_factory=dict)
+    # Import only the slot subset for these rids; empty -> all rids in header.
+    selected_rids: List[str] = field(default_factory=list)
+    # on_oom: "fail" | "skip" | "retry_smaller"; max_tokens_to_import: int | None
+    policy: Dict[str, Any] = field(default_factory=dict)
+    # TEMPO phase 6.4: when True, rebuild a Req from each restored rid's view and
+    # enqueue it decode-ready (continue generation). When False (phase 5 behaviour),
+    # only bind KV slots and return rid_device_slots.
+    resume_decode: bool = False
+
+
+@dataclass
+class ImportKVSnapshotReqOutput(BaseReq):
+    success: bool
+    message: str = ""
+    # Successfully imported rids.
+    restored: List[str] = field(default_factory=list)
+    # [{"rid": ..., "reason": "oom"|...}]
+    skipped: List[Dict[str, Any]] = field(default_factory=list)
+    # rid -> new device slot ids (P0 minimal metadata; full Req rebuild is phase 6).
+    rid_device_slots: Dict[str, List[int]] = field(default_factory=dict)
+    # rids re-enqueued for decode continuation when resume_decode=True (phase 6.4).
+    resumed: List[str] = field(default_factory=list)
+    compat: Dict[str, Any] = field(default_factory=dict)
+    stats: Dict[str, Any] = field(default_factory=dict)
+    errors: List[Dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
 class UpdateWeightFromDiskReqInput(BaseReq):
     # The model path with the new weights
     model_path: str

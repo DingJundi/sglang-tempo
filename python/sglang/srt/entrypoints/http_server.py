@@ -79,8 +79,10 @@ from sglang.srt.managers.io_struct import (
     ConfigureLoggingReq,
     DestroyWeightsUpdateGroupReqInput,
     EmbeddingReqInput,
+    ExportKVSnapshotReqInput,
     GenerateReqInput,
     GetWeightsByNameReqInput,
+    ImportKVSnapshotReqInput,
     InitWeightsSendGroupForRemoteInstanceReqInput,
     InitWeightsUpdateGroupReqInput,
     LoadLoRAAdapterReqInput,
@@ -1069,10 +1071,28 @@ async def separate_reasoning_request(obj: SeparateReasoningReqInput, request: Re
 
 @app.post("/pause_generation")
 async def pause_generation(request: Request):
-    """Pause generation."""
-    await _global_state.tokenizer_manager.pause_generation()
+    """Pause generation.
+
+    Query param ``mode`` (TEMPO phase 5):
+      - ``abort`` (default): freeze and abort all in-flight requests (pin baseline for
+        weight updates).
+      - ``suspend``: freeze new admissions only; do not abort in-flight requests so KV
+        enters a snapshot-ready quiescent state.
+        Note: ``suspend`` is TEMPO-specific and is not the same as upstream ``in_place``.
+    """
+    mode = request.query_params.get("mode", "abort")
+    if mode not in ("abort", "suspend"):
+        return ORJSONResponse(
+            content={"error": "invalid_pause_mode", "mode": mode, "status": "error"},
+            status_code=400,
+        )
+    await _global_state.tokenizer_manager.pause_generation(mode=mode)
     return ORJSONResponse(
-        content={"message": "Generation paused successfully.", "status": "ok"},
+        content={
+            "message": "Generation paused successfully.",
+            "status": "ok",
+            "mode": mode,
+        },
         status_code=200,
     )
 
@@ -1085,6 +1105,168 @@ async def continue_generation(request: Request):
         content={"message": "Generation continued successfully.", "status": "ok"},
         status_code=200,
     )
+
+
+@app.post("/export_kv_snapshot")
+async def export_kv_snapshot(request: Request):
+    """TEMPO phase 5.2: export a collective KV cache snapshot.
+
+    Call ``POST /pause_generation?mode=suspend`` first (not enforced here). The
+    response carries paths, stats, and compat only; KV tensors are **not** inlined
+    (large KV is written to local/shared files; see TEMPO phase-5 plan section 0.7).
+    Per-rid views include token ids for KV resume plus (phase 6.1b) the
+    suspended-segment completion ``output_token_logprobs`` when the request ran
+    with ``return_logprob`` (else null) and a serialised ``sampling_params`` for
+    decode-continuation; these are small token metadata, not KV tensors.
+
+    TODO(phase-6): GRPO group / policy_version homogeneity is a TEMPO control-plane
+    concern; this handler has no group_id and exports all (or filtered) running rids.
+
+    Single DP rank: return a flat shard payload; dp_size>1: aggregate as shards[]
+    (plan section 3.5).
+    """
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+
+    obj = ExportKVSnapshotReqInput(
+        snapshot_id=body.get("snapshot_id", "") or "",
+        export_rids=body.get("rids", []) or [],
+        include_unfinished_page=bool(body.get("include_unfinished_page", False)),
+        format_version=int(body.get("format_version", 1)),
+        artifact_dir=body.get("artifact_dir", None),
+    )
+
+    outputs = await _global_state.tokenizer_manager.export_kv_snapshot(obj)
+
+    shards = []
+    seen_rids = {}
+    errors = []
+    for out in outputs:
+        snapshot_ref = {
+            "snapshot_id": out.snapshot_id,
+            "format_version": obj.format_version,
+            "dp_rank": out.dp_rank,
+            "tp_rank": out.tp_rank,
+            "pp_rank": out.pp_rank,
+            "artifacts": out.artifact_paths,
+        }
+        # Each rid must appear on at most one dp_rank (DP-attention sharding contract).
+        for rid in out.per_rid_view:
+            if rid in seen_rids:
+                errors.append(
+                    {
+                        "code": "duplicate_rid",
+                        "message": f"rid {rid} appears in dp_rank "
+                        f"{seen_rids[rid]} and {out.dp_rank}",
+                        "detail": {},
+                    }
+                )
+            else:
+                seen_rids[rid] = out.dp_rank
+        shards.append(
+            {
+                "dp_rank": out.dp_rank,
+                "success": out.success,
+                "snapshot_ref": snapshot_ref,
+                "per_rid_view": out.per_rid_view,
+                "skipped_rids": out.skipped_rids,
+                "compat": out.compat,
+                "stats": out.stats,
+                "errors": out.errors,
+            }
+        )
+
+    all_success = all(s["success"] for s in shards) and not errors
+
+    if len(shards) == 1 and not errors:
+        # Single DP rank: flatten to the per-shard response shape (plan section 3.2).
+        shard = shards[0]
+        content = {
+            "status": "ok" if shard["success"] else "error",
+            "snapshot_ref": shard["snapshot_ref"],
+            "per_rid_view": shard["per_rid_view"],
+            "skipped_rids": shard["skipped_rids"],
+            "compat": shard["compat"],
+            "stats": shard["stats"],
+            "errors": shard["errors"],
+        }
+        return ORJSONResponse(
+            content=content, status_code=200 if shard["success"] else 500
+        )
+
+    content = {
+        "status": "ok" if all_success else "error",
+        "shards": shards,
+        "all_success": all_success,
+        "errors": errors,
+    }
+    return ORJSONResponse(content=content, status_code=200 if all_success else 500)
+
+
+@app.post("/import_kv_snapshot")
+async def import_kv_snapshot(request: Request):
+    """TEMPO phase 5.3: partial import of a collective KV snapshot by selected_rids.
+
+    Request body carries snapshot_ref (paths/metadata), selected_rids, and policy only.
+    The Scheduler loads KV tensors from local/shared files and performs H2D; tensors are
+    not inlined in the HTTP body (see TEMPO phase-5 plan section 0.7).
+    """
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+
+    obj = ImportKVSnapshotReqInput(
+        snapshot_ref=body.get("snapshot_ref", {}) or {},
+        selected_rids=body.get("selected_rids", []) or [],
+        policy=body.get("policy", {}) or {},
+        resume_decode=bool(body.get("resume_decode", False)),
+    )
+
+    outputs = await _global_state.tokenizer_manager.import_kv_snapshot(obj)
+
+    shards = []
+    for out in outputs:
+        shards.append(
+            {
+                "dp_rank": getattr(out, "dp_rank", 0),
+                "success": out.success,
+                "restored": out.restored,
+                "skipped": out.skipped,
+                "rid_device_slots": out.rid_device_slots,
+                "resumed": getattr(out, "resumed", []),
+                "compat": out.compat,
+                "stats": out.stats,
+                "errors": out.errors,
+            }
+        )
+
+    all_success = all(s["success"] for s in shards)
+
+    if len(shards) == 1:
+        shard = shards[0]
+        content = {
+            "status": "ok" if shard["success"] else "error",
+            "restored": shard["restored"],
+            "skipped": shard["skipped"],
+            "rid_device_slots": shard["rid_device_slots"],
+            "resumed": shard["resumed"],
+            "compat": shard["compat"],
+            "stats": shard["stats"],
+            "errors": shard["errors"],
+        }
+        return ORJSONResponse(
+            content=content, status_code=200 if shard["success"] else 500
+        )
+
+    content = {
+        "status": "ok" if all_success else "error",
+        "shards": shards,
+        "all_success": all_success,
+    }
+    return ORJSONResponse(content=content, status_code=200 if all_success else 500)
 
 
 ##### OpenAI-compatible API endpoints #####

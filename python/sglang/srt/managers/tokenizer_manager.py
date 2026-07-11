@@ -1165,10 +1165,18 @@ class TokenizerManager(TokenizerCommunicatorMixin):
                 self.metrics_collector.labels
             )
 
-    async def pause_generation(self):
+    async def pause_generation(self, mode: str = "abort"):
+        # TEMPO phase 5: pause supports two semantics.
+        #   mode="abort" (default): pin baseline for weight updates (abort_all).
+        #   mode="suspend": freeze admissions only; do not abort in-flight requests so KV
+        #     enters a snapshot-ready quiescent state.
+        #     suspend is TEMPO-specific and is not upstream main's in_place.
+        if mode not in ("abort", "suspend"):
+            raise ValueError(f"invalid_pause_mode: {mode!r}")
         async with self.is_pause_cond:
             self.is_pause = True
-            self.abort_request(abort_all=True)
+            if mode == "abort":
+                self.abort_request(abort_all=True)
 
     async def continue_generation(self):
         async with self.is_pause_cond:
@@ -1616,12 +1624,12 @@ class TokenizerManager(TokenizerCommunicatorMixin):
             return
 
         if len(recv_obj.input_token_logprobs_val) > 0:
-            state.input_token_logprobs_val.extend(
-                recv_obj.input_token_logprobs_val[recv_obj_index]
-            )
-            state.input_token_logprobs_idx.extend(
-                recv_obj.input_token_logprobs_idx[recv_obj_index]
-            )
+            input_lp_val = recv_obj.input_token_logprobs_val[recv_obj_index]
+            input_lp_idx = recv_obj.input_token_logprobs_idx[recv_obj_index]
+            if input_lp_val is not None:
+                state.input_token_logprobs_val.extend(input_lp_val)
+            if input_lp_idx is not None:
+                state.input_token_logprobs_idx.extend(input_lp_idx)
         state.output_token_logprobs_val.extend(
             recv_obj.output_token_logprobs_val[recv_obj_index]
         )

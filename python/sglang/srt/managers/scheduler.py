@@ -24,7 +24,7 @@ from collections import deque
 from concurrent import futures
 from dataclasses import dataclass
 from http import HTTPStatus
-from typing import Deque, Dict, List, Optional, Tuple, Union
+from typing import Any, Deque, Dict, List, Optional, Tuple, Union
 
 import psutil
 import setproctitle
@@ -77,6 +77,8 @@ from sglang.srt.managers.io_struct import (
     ExpertDistributionReq,
     ExpertDistributionReqOutput,
     ExpertDistributionReqType,
+    ExportKVSnapshotReqInput,
+    ExportKVSnapshotReqOutput,
     FlushCacheReqInput,
     FlushCacheReqOutput,
     FreezeGCReq,
@@ -86,6 +88,8 @@ from sglang.srt.managers.io_struct import (
     GetLoadReqOutput,
     GetWeightsByNameReqInput,
     HealthCheckOutput,
+    ImportKVSnapshotReqInput,
+    ImportKVSnapshotReqOutput,
     InitWeightsSendGroupForRemoteInstanceReqInput,
     InitWeightsSendGroupForRemoteInstanceReqOutput,
     InitWeightsUpdateGroupReqInput,
@@ -128,6 +132,8 @@ from sglang.srt.managers.schedule_policy import (
     PrefillAdder,
     SchedulePolicy,
 )
+from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.managers.scheduler_dp_attn_mixin import SchedulerDPAttnMixin
 from sglang.srt.managers.scheduler_input_blocker import SchedulerInputBlocker
 from sglang.srt.managers.scheduler_metrics_mixin import (
@@ -201,6 +207,35 @@ TEST_RETRACT = envs.SGLANG_TEST_RETRACT.get()
 TEST_RETRACT_INTERVAL = envs.SGLANG_TEST_RETRACT_INTERVAL.get()
 TEST_RETRACT_NO_PREFILL_BS = envs.SGLANG_TEST_RETRACT_NO_PREFILL_BS.get()
 GRAMMAR_TIMEOUT = float(os.environ.get("SGLANG_GRAMMAR_TIMEOUT", 300))
+
+
+def _serialize_sampling_params(sampling_params) -> Dict[str, Any]:
+    """JSON-serialisable subset of SamplingParams for KV snapshot resume.
+
+    TEMPO phase 6.4: captures the fields needed to rebuild a decode-continuation
+    request (remaining ``max_new_tokens``, sampling knobs, stop conditions). Sets
+    are converted to sorted lists so the view file stays JSON-friendly.
+    """
+    if sampling_params is None:
+        return {}
+    stop_token_ids = getattr(sampling_params, "stop_token_ids", None)
+    return {
+        "max_new_tokens": getattr(sampling_params, "max_new_tokens", None),
+        "min_new_tokens": getattr(sampling_params, "min_new_tokens", 0),
+        "temperature": getattr(sampling_params, "temperature", 1.0),
+        "top_p": getattr(sampling_params, "top_p", 1.0),
+        "top_k": getattr(sampling_params, "top_k", -1),
+        "min_p": getattr(sampling_params, "min_p", 0.0),
+        "frequency_penalty": getattr(sampling_params, "frequency_penalty", 0.0),
+        "presence_penalty": getattr(sampling_params, "presence_penalty", 0.0),
+        "repetition_penalty": getattr(sampling_params, "repetition_penalty", 1.0),
+        "stop_token_ids": (
+            sorted(stop_token_ids) if stop_token_ids is not None else None
+        ),
+        "stop_strs": getattr(sampling_params, "stop_strs", None),
+        "ignore_eos": getattr(sampling_params, "ignore_eos", False),
+        "skip_special_tokens": getattr(sampling_params, "skip_special_tokens", True),
+    }
 
 
 @dataclass
@@ -536,6 +571,8 @@ class Scheduler(
                 (BatchTokenizedGenerateReqInput, self.handle_batch_generate_request),
                 (BatchTokenizedEmbeddingReqInput, self.handle_batch_embedding_request),
                 (FlushCacheReqInput, self.flush_cache_wrapped),
+                (ExportKVSnapshotReqInput, self.export_kv_snapshot),
+                (ImportKVSnapshotReqInput, self.import_kv_snapshot),
                 (ClearHiCacheReqInput, self.clear_hicache_storage_wrapped),
                 (AbortReq, self.abort_request),
                 (OpenSessionReqInput, self.open_session),
@@ -2193,6 +2230,619 @@ class Scheduler(
     def flush_cache_wrapped(self, recv_req: FlushCacheReqInput):
         success = self.flush_cache()
         return FlushCacheReqOutput(success=success)
+
+    def _build_kv_snapshot_compat(self) -> Dict[str, Any]:
+        """Build compat metadata for a KV snapshot (import-side re-validation)."""
+        from sglang.version import __version__ as sglang_version
+
+        mc = self.model_config
+        return {
+            "sglang_version": sglang_version,
+            "model_path": self.server_args.model_path,
+            "dtype": str(mc.dtype).replace("torch.", ""),
+            "page_size": self.page_size,
+            "head_num": mc.num_key_value_heads,
+            "head_dim": mc.head_dim,
+            "layer_num": mc.num_hidden_layers,
+            "tp_size": self.tp_size,
+            "dp_size": self.server_args.dp_size,
+            "disable_radix_cache": bool(self.server_args.disable_radix_cache),
+            "enable_dp_attention": bool(self.server_args.enable_dp_attention),
+            "disaggregation_mode": str(self.server_args.disaggregation_mode),
+        }
+
+    def export_kv_snapshot(self, recv_req: ExportKVSnapshotReqInput):
+        """TEMPO phase 5.2: export a collective KV cache snapshot.
+
+        Runs at the ``process_input_requests()`` quiescent point (same class as
+        ``flush_cache``); must not be called mid-forward while KV is being written.
+        P0 blocks the Scheduler and performs a synchronous D2H copy.
+
+        Algorithm (plan sections 5.2 C / 8.5):
+          1. cuda.synchronize()
+          2. Select reqs (filter by export_rids; empty means all running)
+          3. Per rid, read device slots from
+             ``req_to_token[req_pool_idx, :kv_committed_len]``
+          4. slot_union = deduplicated sorted device slots
+          5. get_cpu_copy(slot_union) (PCIe D2H to host RAM)
+          6. Map device_slot -> snapshot_slot_index
+          7. Write header.json + kv_shard.bin (torch.save) + views/{rid}.json
+        Large KV is written to local files only; not inlined over HTTP/ZMQ (plan 0.7).
+        """
+        import json
+        import uuid
+
+        t0 = time.perf_counter()
+        errors: List[Dict[str, Any]] = []
+
+        snapshot_id = recv_req.snapshot_id or uuid.uuid4().hex
+        compat = self._build_kv_snapshot_compat()
+
+        def _fail(code: str, message: str) -> ExportKVSnapshotReqOutput:
+            errors.append({"code": code, "message": message, "detail": {}})
+            logger.warning("export_kv_snapshot failed: %s - %s", code, message)
+            return ExportKVSnapshotReqOutput(
+                success=False,
+                message=message,
+                snapshot_id=snapshot_id,
+                dp_rank=self.dp_rank or 0,
+                tp_rank=self.tp_rank,
+                pp_rank=self.pp_rank,
+                compat=compat,
+                errors=errors,
+            )
+
+        # --- P0 scope constraints (fail-fast; see plan section 0.5) ---
+        if self.disaggregation_mode != DisaggregationMode.NULL:
+            return _fail(
+                "unsupported_config",
+                "pd_disaggregation: KV snapshot requires monolithic mode "
+                "(disaggregation_mode=null)",
+            )
+        if not self.spec_algorithm.is_none():
+            return _fail(
+                "unsupported_config",
+                "speculative: P0 does not export draft KV",
+            )
+        kv_allocator = self.token_to_kv_pool_allocator
+        if not hasattr(kv_allocator, "get_cpu_copy"):
+            return _fail(
+                "unsupported_config",
+                f"pool type {type(kv_allocator).__name__} does not support get_cpu_copy",
+            )
+
+        # --- Select reqs to export ---
+        running_reqs = list(self.running_batch.reqs)
+        if self.chunked_req is not None:
+            # P0: chunked_req exports only the committed prefix (within kv_committed_len).
+            running_reqs.append(self.chunked_req)
+        rid_to_req = {req.rid: req for req in running_reqs}
+
+        skipped_rids: List[str] = []
+        if recv_req.export_rids:
+            selected = []
+            for rid in recv_req.export_rids:
+                if rid in rid_to_req:
+                    selected.append(rid_to_req[rid])
+                else:
+                    skipped_rids.append(rid)
+                    errors.append(
+                        {"code": "rid_not_found", "message": rid, "detail": {}}
+                    )
+        else:
+            selected = running_reqs
+
+        # --- Sync point: wait for in-flight forward/copy to finish ---
+        torch.cuda.synchronize()
+
+        # --- Collect per-rid device slot chains ---
+        req_to_token = self.req_to_token_pool.req_to_token
+        per_rid_slots: Dict[str, List[int]] = {}
+        union_set = set()
+        for req in selected:
+            committed_len = int(req.kv_committed_len)
+            if committed_len <= 0 or req.req_pool_idx is None:
+                skipped_rids.append(req.rid)
+                continue
+            device_slots = (
+                req_to_token[req.req_pool_idx, :committed_len].cpu().tolist()
+            )
+            per_rid_slots[req.rid] = device_slots
+            union_set.update(device_slots)
+
+        slot_union = sorted(union_set)
+        slot_to_snapshot_idx = {slot: i for i, slot in enumerate(slot_union)}
+
+        # --- Artifact directory ---
+        artifact_root = recv_req.artifact_dir or os.path.join(
+            "/tmp", f"sglang_kv_snap_{snapshot_id}"
+        )
+        shard_tag = f"dp{self.dp_rank or 0}_tp{self.tp_rank}_pp{self.pp_rank}"
+        shard_dir = os.path.join(artifact_root, shard_tag)
+        views_dir = os.path.join(shard_dir, "views")
+        os.makedirs(views_dir, exist_ok=True)
+        header_path = os.path.join(shard_dir, "header.json")
+        kv_shard_path = os.path.join(shard_dir, "kv_shard.bin")
+
+        # --- D2H copy KV to host RAM and persist ---
+        num_tokens_total = 0
+        try:
+            if slot_union:
+                kv_cpu = kv_allocator.get_cpu_copy(slot_union)
+                torch.save(kv_cpu, kv_shard_path)
+            else:
+                torch.save([], kv_shard_path)
+        except Exception as e:  # noqa: BLE001
+            return _fail("export_inflight_race", f"get_cpu_copy/save failed: {e}")
+
+        # --- Write per-rid views ---
+        per_rid_view: Dict[str, Dict[str, Any]] = {}
+        for req in selected:
+            if req.rid not in per_rid_slots:
+                continue
+            device_slots = per_rid_slots[req.rid]
+            snapshot_slot_ids = [slot_to_snapshot_idx[s] for s in device_slots]
+            committed_len = int(req.kv_committed_len)
+            num_tokens_total += committed_len
+            # TEMPO phase 6.1b: export per-token completion logprobs so the
+            # control plane can rebuild non-zero behaviour-policy logprobs for
+            # the suspended segment (0.0 placeholder would break decoupled /
+            # recompute_logprob=False PPO). Only available when the request ran
+            # with return_logprob; otherwise null and the control plane records a
+            # suspension_missing_logprobs warning.
+            return_logprob = bool(getattr(req, "return_logprob", False))
+            output_token_logprobs = (
+                list(req.output_token_logprobs_val)
+                if return_logprob
+                and getattr(req, "output_token_logprobs_val", None) is not None
+                else None
+            )
+            view = {
+                "rid": req.rid,
+                "snapshot_slot_ids": snapshot_slot_ids,
+                "device_slot_ids_at_export": device_slots,
+                "kv_committed_len": committed_len,
+                "origin_input_ids": list(req.origin_input_ids),
+                "output_ids": list(req.output_ids),
+                "extra_key": getattr(req, "extra_key", None),
+                # RL / resume metadata (phase 6.1b / phase 6.4 Req rebuild).
+                "return_logprob": return_logprob,
+                "logprob_start_len": int(getattr(req, "logprob_start_len", 0)),
+                "output_token_logprobs": output_token_logprobs,
+                "sampling_params": _serialize_sampling_params(req.sampling_params),
+            }
+            view_path = os.path.join(views_dir, f"{req.rid}.json")
+            with open(view_path, "w") as f:
+                json.dump(view, f)
+            # The HTTP per_rid_view echoes the small RL token metadata inline so
+            # the TEMPO control plane (SuspensionManager) can populate VBC fields
+            # without reading engine-local view files. KV tensors stay in files.
+            per_rid_view[req.rid] = {
+                "view_path": view_path,
+                "num_tokens": committed_len,
+                "kv_committed_len": committed_len,
+                "origin_input_ids": list(req.origin_input_ids),
+                "output_ids": list(req.output_ids),
+                "output_token_logprobs": output_token_logprobs,
+            }
+
+        # --- Write header.json ---
+        header = {
+            "snapshot_id": snapshot_id,
+            "format_version": recv_req.format_version,
+            "dp_rank": self.dp_rank or 0,
+            "tp_rank": self.tp_rank,
+            "pp_rank": self.pp_rank,
+            "slot_union": slot_union,
+            "snapshot_slot_count": len(slot_union),
+            "compat": compat,
+            "rids": list(per_rid_view.keys()),
+        }
+        with open(header_path, "w") as f:
+            json.dump(header, f)
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        logger.info(
+            "export_kv_snapshot done: snapshot_id=%s rids=%d slots=%d elapsed_ms=%.1f",
+            snapshot_id,
+            len(per_rid_view),
+            len(slot_union),
+            elapsed_ms,
+        )
+        return ExportKVSnapshotReqOutput(
+            success=True,
+            message="ok",
+            snapshot_id=snapshot_id,
+            dp_rank=self.dp_rank or 0,
+            tp_rank=self.tp_rank,
+            pp_rank=self.pp_rank,
+            compat=compat,
+            artifact_paths={
+                "header_json": header_path,
+                "kv_shard_path": kv_shard_path,
+                "views_dir": views_dir,
+            },
+            per_rid_view=per_rid_view,
+            skipped_rids=skipped_rids,
+            stats={
+                "elapsed_ms": round(elapsed_ms, 2),
+                "num_slots": len(slot_union),
+                "num_tokens_total": num_tokens_total,
+                "num_rids": len(per_rid_view),
+            },
+            errors=errors,
+        )
+
+    def import_kv_snapshot(self, recv_req: ImportKVSnapshotReqInput):
+        """TEMPO phase 5.3: partial import of a collective KV snapshot by selected_rids.
+
+        Algorithm (plan sections 6.2 B / 8.6):
+          1. Read header.json and validate compat against current server args
+          2. Read views/{rid}.json for each selected rid
+          3. Compute **subset union** of snapshot_slot_ids (not the full slot_union)
+          4. Read kv_shard.bin (P0: full torch.load then subset indexing)
+          5. allocator.alloc new device slots; handle OOM per policy.on_oom
+          6. load_cpu_copy(kv_slice, new_device_indices) H2D
+          7. Return rid -> new_device_slot_map (full Req rebuild is phase 6)
+
+        Phase 5 does **not** require resuming decode after import (no standard KV enqueue).
+        """
+        import json
+
+        t0 = time.perf_counter()
+        errors: List[Dict[str, Any]] = []
+        policy = recv_req.policy or {}
+        on_oom = policy.get("on_oom", "fail")
+
+        compat = self._build_kv_snapshot_compat()
+
+        def _fail(code: str, message: str) -> ImportKVSnapshotReqOutput:
+            errors.append({"code": code, "message": message, "detail": {}})
+            logger.warning("import_kv_snapshot failed: %s - %s", code, message)
+            return ImportKVSnapshotReqOutput(
+                success=False, message=message, compat=compat, errors=errors
+            )
+
+        # --- Parse snapshot_ref ---
+        snapshot_ref = recv_req.snapshot_ref or {}
+        artifacts = snapshot_ref.get("artifacts", {})
+        header_path = artifacts.get("header_json")
+        kv_shard_path = artifacts.get("kv_shard_path")
+        views_dir = artifacts.get("views_dir")
+        if not header_path or not os.path.exists(header_path):
+            return _fail("artifact_missing", f"header_json missing: {header_path}")
+        if not kv_shard_path or not os.path.exists(kv_shard_path):
+            return _fail("artifact_missing", f"kv_shard missing: {kv_shard_path}")
+
+        with open(header_path) as f:
+            header = json.load(f)
+
+        # --- Re-validate compat (fail-fast to avoid silent corruption) ---
+        src_compat = header.get("compat", {})
+        for key in ("page_size", "head_num", "head_dim", "layer_num", "dtype"):
+            if key in src_compat and key in compat and src_compat[key] != compat[key]:
+                return _fail(
+                    "incompatible_compat",
+                    f"{key} mismatch: snapshot={src_compat[key]} target={compat[key]}",
+                )
+
+        kv_allocator = self.token_to_kv_pool_allocator
+        if not hasattr(kv_allocator, "load_cpu_copy"):
+            return _fail(
+                "unsupported_config",
+                f"pool type {type(kv_allocator).__name__} does not support load_cpu_copy",
+            )
+
+        # --- Select rids ---
+        selected_rids = recv_req.selected_rids or list(header.get("rids", []))
+
+        # --- Read views and compute subset slot union ---
+        rid_to_view: Dict[str, Dict[str, Any]] = {}
+        skipped: List[Dict[str, Any]] = []
+        subset_snapshot_slots = set()
+        for rid in selected_rids:
+            view_path = os.path.join(views_dir, f"{rid}.json") if views_dir else None
+            if not view_path or not os.path.exists(view_path):
+                skipped.append({"rid": rid, "reason": "view_missing"})
+                continue
+            with open(view_path) as f:
+                view = json.load(f)
+            rid_to_view[rid] = view
+            subset_snapshot_slots.update(view.get("snapshot_slot_ids", []))
+
+        if not rid_to_view:
+            return ImportKVSnapshotReqOutput(
+                success=True,
+                message="no rid to import",
+                restored=[],
+                skipped=skipped,
+                compat=compat,
+                stats={"elapsed_ms": 0.0, "num_slots_loaded": 0},
+                errors=errors,
+            )
+
+        # --- Read kv_shard (P0: full load, subset indexing) ---
+        torch.cuda.synchronize()
+        try:
+            full_kv_cpu = torch.load(kv_shard_path, map_location="cpu")
+        except Exception as e:  # noqa: BLE001
+            return _fail("artifact_missing", f"torch.load failed: {e}")
+
+        # full_kv_cpu is [layer][chunk][k|v], aligned with slot_union order (see export
+        # get_cpu_copy). P0 simplification: require cpu_offloading_chunk_size >=
+        # len(slot_union) (single chunk); otherwise subset addressing needs chunk
+        # reassembly (future work).
+        sorted_subset = sorted(subset_snapshot_slots)
+        snapshot_idx_to_subset_pos = {s: i for i, s in enumerate(sorted_subset)}
+
+        def _slice_subset(kv_cpu, subset_idx: List[int]):
+            """Slice rows at subset_idx from full host KV (slot_union order)."""
+            idx_tensor = torch.tensor(subset_idx, dtype=torch.long)
+            sliced = []
+            for layer in kv_cpu:
+                # layer: list of [k_chunk, v_chunk]; P0 assumes a single chunk
+                k_parts = torch.cat([c[0] for c in layer], dim=0)
+                v_parts = torch.cat([c[1] for c in layer], dim=0)
+                k_sub = k_parts.index_select(0, idx_tensor)
+                v_sub = v_parts.index_select(0, idx_tensor)
+                sliced.append([[k_sub, v_sub]])
+            return sliced
+
+        # --- Allocate device slots per rid and H2D ---
+        restored: List[str] = []
+        rid_device_slots: Dict[str, List[int]] = {}
+        num_slots_loaded = 0
+
+        # retry_smaller: import in descending order by slot count
+        order = list(rid_to_view.keys())
+        if on_oom == "retry_smaller":
+            order.sort(
+                key=lambda r: len(rid_to_view[r].get("snapshot_slot_ids", [])),
+                reverse=True,
+            )
+
+        allocated_for_rollback: List[torch.Tensor] = []
+        try:
+            for rid in order:
+                view = rid_to_view[rid]
+                snap_slots = view.get("snapshot_slot_ids", [])
+                need = len(snap_slots)
+                if need == 0:
+                    restored.append(rid)
+                    rid_device_slots[rid] = []
+                    continue
+                new_slots = kv_allocator.alloc(need)
+                if new_slots is None:
+                    if on_oom == "fail":
+                        raise MemoryError(f"OOM allocating {need} slots for {rid}")
+                    skipped.append({"rid": rid, "reason": "oom"})
+                    continue
+                allocated_for_rollback.append(new_slots)
+                # Row positions of this rid within the subset tensor
+                subset_pos = [snapshot_idx_to_subset_pos[s] for s in snap_slots]
+                kv_slice = _slice_subset(full_kv_cpu, subset_pos)
+                kv_allocator.load_cpu_copy(kv_slice, new_slots)
+                rid_device_slots[rid] = new_slots.cpu().tolist()
+                restored.append(rid)
+                num_slots_loaded += need
+        except MemoryError as e:
+            # on_oom=fail: roll back allocated slots to avoid partial import state
+            for slots in allocated_for_rollback:
+                kv_allocator.free(slots)
+            torch.cuda.synchronize()
+            return _fail("oom", str(e))
+
+        torch.cuda.synchronize()
+
+        # --- TEMPO phase 6.4: rebuild Req and resume decode (optional) ---
+        resumed: List[str] = []
+        if recv_req.resume_decode and restored:
+            try:
+                resumed = self._resume_imported_decode(
+                    restored, rid_to_view, rid_device_slots
+                )
+            except Exception as e:  # noqa: BLE001
+                # Resume is best-effort; KV import already succeeded. Surface the
+                # error but do not fail the whole import.
+                errors.append(
+                    {"code": "resume_failed", "message": str(e), "detail": {}}
+                )
+                logger.error("resume_imported_decode failed", exc_info=True)
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        logger.info(
+            "import_kv_snapshot done: restored=%d skipped=%d resumed=%d "
+            "slots=%d elapsed_ms=%.1f",
+            len(restored),
+            len(skipped),
+            len(resumed),
+            num_slots_loaded,
+            elapsed_ms,
+        )
+        return ImportKVSnapshotReqOutput(
+            success=True,
+            message="ok",
+            restored=restored,
+            skipped=skipped,
+            rid_device_slots=rid_device_slots,
+            resumed=resumed,
+            compat=compat,
+            stats={
+                "elapsed_ms": round(elapsed_ms, 2),
+                "num_slots_loaded": num_slots_loaded,
+            },
+            errors=errors,
+        )
+
+    # ------------------------------------------------------------------
+    # TEMPO phase 6.4: import-resume (rebuild Req + decode continuation)
+    # ------------------------------------------------------------------
+    def _deserialize_sampling_params(self, sp: Dict[str, Any]) -> SamplingParams:
+        """Rebuild SamplingParams from an export view's serialised dict."""
+        sp = sp or {}
+        params = SamplingParams(
+            max_new_tokens=sp.get("max_new_tokens") or 16,
+            min_new_tokens=sp.get("min_new_tokens", 0),
+            temperature=sp.get("temperature", 1.0),
+            top_p=sp.get("top_p", 1.0),
+            top_k=sp.get("top_k", -1),
+            min_p=sp.get("min_p", 0.0),
+            frequency_penalty=sp.get("frequency_penalty", 0.0),
+            presence_penalty=sp.get("presence_penalty", 0.0),
+            repetition_penalty=sp.get("repetition_penalty", 1.0),
+            stop_token_ids=sp.get("stop_token_ids"),
+            stop=sp.get("stop_strs"),
+            ignore_eos=sp.get("ignore_eos", False),
+            skip_special_tokens=sp.get("skip_special_tokens", True),
+        )
+        params.normalize(self.tokenizer)
+        return params
+
+    def _rebuild_req_from_view(
+        self, rid: str, view: Dict[str, Any], device_slots: List[int]
+    ) -> Req:
+        """Rebuild a decode-continuation ``Req`` from an export view + imported KV.
+
+        Binds the already-imported device slots into ``req_to_token`` WITHOUT a
+        second KV allocation. Follows the PD-disagg ``_pre_alloc`` convention:
+        keep ``fill_len = len(origin) + max(len(output) - 1, 0)`` committed tokens
+        in ``req_to_token`` and reserve the last generated token as the first
+        decode input; trailing imported slots beyond ``fill_len`` are freed (their
+        KV is recomputed on the first decode step).
+
+        TODO(agent): GPU cluster validation required (engine-deps rule). The
+        mid-decode resume off-by-one (last token re-fed vs committed) and the
+        decode-batch tensor setup in :meth:`_resume_imported_decode` must be
+        verified against an un-suspended baseline. Spec/grammar/overlap paths are
+        out of P0 scope (export fail-fast already excludes spec / PD).
+        """
+        origin = list(view.get("origin_input_ids", []))
+        output = list(view.get("output_ids", []))
+        sampling_params = self._deserialize_sampling_params(
+            view.get("sampling_params", {})
+        )
+        req = Req(
+            rid=rid,
+            origin_input_text="",
+            origin_input_ids=origin,
+            sampling_params=sampling_params,
+            return_logprob=bool(view.get("return_logprob", False)),
+            top_logprobs_num=int(view.get("top_logprobs_num", 0)),
+            token_ids_logprob=view.get("token_ids_logprob"),
+            stream=False,
+            eos_token_ids=self.model_config.hf_eos_token_id,
+            vocab_size=self.model_config.vocab_size,
+            extra_key=view.get("extra_key"),
+        )
+        req.tokenizer = self.tokenizer
+        req.output_ids = list(output)
+
+        device = self.token_to_kv_pool_allocator.device
+        slots = torch.tensor(device_slots, dtype=torch.int64, device=device)
+        fill_len = len(origin) + max(len(output) - 1, 0)
+        fill_len = min(fill_len, slots.numel())
+
+        req_pool_indices = self.req_to_token_pool.alloc(1)
+        assert req_pool_indices is not None, "req_to_token_pool is full"
+        req.req_pool_idx = req_pool_indices[0]
+        self.req_to_token_pool.write(
+            (req.req_pool_idx, slice(0, fill_len)), slots[:fill_len]
+        )
+        # Free imported slots beyond fill_len: the last generated token is re-fed
+        # as the first decode input, so its KV is recomputed (not reused).
+        if slots.numel() > fill_len:
+            self.token_to_kv_pool_allocator.free(slots[fill_len:])
+
+        req.kv_allocated_len = fill_len
+        req.kv_committed_len = fill_len
+        req.fill_ids = origin + output
+        req.extend_input_len = len(origin)
+        req.prefix_indices = torch.empty((0,), dtype=torch.int64, device=device)
+        req.already_computed = 0
+        req.is_retracted = False
+
+        if req.return_logprob:
+            logprobs = view.get("output_token_logprobs")
+            if logprobs is not None:
+                req.output_token_logprobs_val = list(logprobs)
+                req.output_token_logprobs_idx = list(output)
+                # Do not re-stream logprobs already known at suspension.
+                req.send_output_token_logprobs_offset = len(output)
+            req.logprob_start_len = int(view.get("logprob_start_len", 0))
+
+        req.time_stats.forward_entry_time = time.perf_counter()
+        return req
+
+    def _resume_imported_decode(
+        self,
+        restored: List[str],
+        rid_to_view: Dict[str, Dict[str, Any]],
+        rid_device_slots: Dict[str, List[int]],
+    ) -> List[str]:
+        """Rebuild Reqs for *restored* rids and enqueue them decode-ready.
+
+        TODO(agent): cluster-validate. Reuses ``ScheduleBatch.prepare_for_decode``
+        to build the decode tensors and merges into ``running_batch``; the next
+        event-loop iteration runs a normal decode step. Verify the first-step
+        token / seq_len alignment against an un-suspended baseline on GPU before
+        enabling in production.
+        """
+        reqs: List[Req] = []
+        resumed: List[str] = []
+        for rid in restored:
+            view = rid_to_view.get(rid)
+            slots = rid_device_slots.get(rid)
+            if view is None or not slots:
+                continue
+            reqs.append(self._rebuild_req_from_view(rid, view, slots))
+            resumed.append(rid)
+
+        if not reqs:
+            return []
+
+        batch = ScheduleBatch.init_new(
+            reqs,
+            self.req_to_token_pool,
+            self.token_to_kv_pool_allocator,
+            self.tree_cache,
+            self.model_config,
+            False,  # overlap resume out of P0; update_running_batch calls prepare_for_decode
+            self.spec_algorithm,
+        )
+        # Seed decode tensors; do NOT call prepare_for_decode here — update_running_batch
+        # will call it once before the first decode step. A second call would set
+        # input_ids=None because output_ids was already cleared.
+        device = self.token_to_kv_pool_allocator.device
+        seq_lens = [r.kv_committed_len for r in reqs]
+        batch.forward_mode = ForwardMode.DECODE
+        batch.req_pool_indices = torch.tensor(
+            [r.req_pool_idx for r in reqs], dtype=torch.int64, device=device
+        )
+        batch.seq_lens = torch.tensor(seq_lens, dtype=torch.int64, device=device)
+        batch.seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int64)
+        batch.orig_seq_lens = torch.tensor(
+            seq_lens, dtype=torch.int32, device=device
+        )
+        batch.seq_lens_sum = sum(seq_lens)
+        batch.output_ids = torch.tensor(
+            [r.output_ids[-1] for r in reqs], dtype=torch.int64, device=device
+        )
+        batch.sampling_info = SamplingBatchInfo.from_schedule_batch(
+            batch,
+            self.model_config.vocab_size,
+        )
+        if batch.return_logprob:
+            batch.top_logprobs_nums = [r.top_logprobs_num for r in reqs]
+            batch.token_ids_logprobs = [r.token_ids_logprob for r in reqs]
+        else:
+            batch.top_logprobs_nums = None
+            batch.token_ids_logprobs = None
+
+        if self.running_batch.is_empty():
+            self.running_batch = batch
+        else:
+            self.running_batch.merge_batch(batch)
+        return resumed
 
     def clear_hicache_storage_wrapped(self, recv_req: ClearHiCacheReqInput):
         if self.enable_hierarchical_cache:

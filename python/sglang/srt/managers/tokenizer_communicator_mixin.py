@@ -30,8 +30,12 @@ from sglang.srt.managers.io_struct import (
     ExpertDistributionReq,
     ExpertDistributionReqOutput,
     ExpertDistributionReqType,
+    ExportKVSnapshotReqInput,
+    ExportKVSnapshotReqOutput,
     FlushCacheReqInput,
     FlushCacheReqOutput,
+    ImportKVSnapshotReqInput,
+    ImportKVSnapshotReqOutput,
     GetInternalStateReq,
     GetInternalStateReqOutput,
     GetLoadReqInput,
@@ -189,6 +193,14 @@ class TokenizerCommunicatorMixin:
         self.flush_cache_communicator = _Communicator(
             self.send_to_scheduler, server_args.dp_size
         )
+        # TEMPO phase 5.2: collective KV snapshot export (DP fan-out, one output per rank).
+        self.export_kv_snapshot_communicator = _Communicator(
+            self.send_to_scheduler, server_args.dp_size
+        )
+        # TEMPO phase 5.3: collective KV snapshot partial import.
+        self.import_kv_snapshot_communicator = _Communicator(
+            self.send_to_scheduler, server_args.dp_size
+        )
         self.clear_hicache_storage_communicator = _Communicator(
             self.send_to_scheduler, server_args.dp_size
         )
@@ -269,6 +281,14 @@ class TokenizerCommunicatorMixin:
                     self.flush_cache_communicator.handle_recv,
                 ),
                 (
+                    ExportKVSnapshotReqOutput,
+                    self.export_kv_snapshot_communicator.handle_recv,
+                ),
+                (
+                    ImportKVSnapshotReqOutput,
+                    self.import_kv_snapshot_communicator.handle_recv,
+                ),
+                (
                     ProfileReqOutput,
                     self.profile_communicator.handle_recv,
                 ),
@@ -297,6 +317,29 @@ class TokenizerCommunicatorMixin:
 
     async def flush_cache(self: TokenizerManager) -> FlushCacheReqOutput:
         return (await self.flush_cache_communicator(FlushCacheReqInput()))[0]
+
+    async def export_kv_snapshot(
+        self: TokenizerManager, obj: ExportKVSnapshotReqInput
+    ) -> List[ExportKVSnapshotReqOutput]:
+        """TEMPO phase 5.2: export a collective KV snapshot.
+
+        dp_size==1 returns a single-element list; dp_size>1 fans out to each DP
+        Scheduler and http_server aggregates rank outputs as shards[] (plan section 3.5).
+        Only metadata/paths are sent; KV tensors are not inlined in the message body.
+        """
+        self.auto_create_handle_loop()
+        return await self.export_kv_snapshot_communicator(obj)
+
+    async def import_kv_snapshot(
+        self: TokenizerManager, obj: ImportKVSnapshotReqInput
+    ) -> List[ImportKVSnapshotReqOutput]:
+        """TEMPO phase 5.3: partial import of a collective KV snapshot.
+
+        dp_size==1 returns a single-element list; dp_size>1 imports each DP Scheduler's
+        local shard and http_server aggregates (plan section 3.5). Paths/metadata only.
+        """
+        self.auto_create_handle_loop()
+        return await self.import_kv_snapshot_communicator(obj)
 
     async def clear_hicache_storage(self: TokenizerManager) -> ClearHiCacheReqOutput:
         """Clear the hierarchical cache storage."""
