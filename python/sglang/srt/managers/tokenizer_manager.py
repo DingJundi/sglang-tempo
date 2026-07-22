@@ -24,7 +24,7 @@ import signal
 import sys
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import nullcontext
 from datetime import datetime
 from enum import Enum
@@ -162,6 +162,28 @@ class ReqState:
     input_token_ids_logprobs_idx: List = dataclasses.field(default_factory=list)
     output_token_ids_logprobs_val: List = dataclasses.field(default_factory=list)
     output_token_ids_logprobs_idx: List = dataclasses.field(default_factory=list)
+
+
+class _BoundedRidTombstones:
+    """Remember recently completed request ids without unbounded growth."""
+
+    def __init__(self, capacity: int = 65536):
+        if capacity <= 0:
+            raise ValueError(f"capacity must be positive, got {capacity}")
+        self.capacity = capacity
+        self._rids: OrderedDict[str, None] = OrderedDict()
+
+    def add(self, rid: str):
+        self._rids.pop(rid, None)
+        self._rids[rid] = None
+        if len(self._rids) > self.capacity:
+            self._rids.popitem(last=False)
+
+    def __contains__(self, rid: str) -> bool:
+        return rid in self._rids
+
+    def __len__(self) -> int:
+        return len(self._rids)
 
 
 class TokenizerManager(TokenizerCommunicatorMixin):
@@ -302,6 +324,8 @@ class TokenizerManager(TokenizerCommunicatorMixin):
         # Request states
         self._chosen_loop = None
         self.rid_to_state: Dict[str, ReqState] = {}
+        self._terminal_rid_tombstones = _BoundedRidTombstones()
+        self.late_post_terminal_output_count = 0
         self.asyncio_tasks = set()
 
         # Health check
@@ -1016,6 +1040,7 @@ class TokenizerManager(TokenizerCommunicatorMixin):
                         # Delete the key to prevent resending abort request to the scheduler and
                         # to ensure aborted request state is cleaned up.
                         if state.obj.rid in self.rid_to_state:
+                            self._terminal_rid_tombstones.add(state.obj.rid)
                             del self.rid_to_state[state.obj.rid]
 
                         # Mark ongoing LoRA request as finished.
@@ -1440,6 +1465,16 @@ class TokenizerManager(TokenizerCommunicatorMixin):
         for i, rid in enumerate(recv_obj.rids):
             state = self.rid_to_state.get(rid, None)
             if state is None:
+                if rid in self._terminal_rid_tombstones:
+                    self.late_post_terminal_output_count += 1
+                    count = self.late_post_terminal_output_count
+                    if count & (count - 1) == 0:
+                        logger.info(
+                            "Ignored post-terminal output for %s; total=%s",
+                            rid,
+                            count,
+                        )
+                    continue
                 logger.error(
                     f"Received output for {rid=} but the state was deleted in TokenizerManager."
                 )
@@ -1548,6 +1583,7 @@ class TokenizerManager(TokenizerCommunicatorMixin):
 
                 trace_req_finish(rid, ts=int(state.finished_time * 1e9))
 
+                self._terminal_rid_tombstones.add(rid)
                 del self.rid_to_state[rid]
 
                 # Mark ongoing LoRA request as finished.

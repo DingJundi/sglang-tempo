@@ -460,6 +460,9 @@ class Scheduler(
         self.waiting_queue: List[Req] = []
         # The running decoding batch for continuous batching
         self.running_batch: ScheduleBatch = ScheduleBatch(reqs=[], batch_is_full=False)
+        # Imported Reqs own KV/request-pool slots, but decode must wait until
+        # TokenizerManager registers the matching HTTP request state.
+        self._tempo_pending_imported_reqs: Dict[str, Req] = {}
         # The current forward batch
         self.cur_batch: Optional[ScheduleBatch] = None
         # The current split prefill batch
@@ -1016,7 +1019,7 @@ class Scheduler(
                 self.process_batch_result(batch, result)
             else:
                 # When the server is idle, do self-check and re-init some states
-                self.self_check_during_idle()
+                self._self_check_during_idle_if_safe()
 
             self.last_batch = batch
 
@@ -1043,7 +1046,7 @@ class Scheduler(
                 self.process_batch_result(tmp_batch, tmp_result)
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
-                self.self_check_during_idle()
+                self._self_check_during_idle_if_safe()
 
             self.launch_batch_sample_if_needed(batch_result)
             self.last_batch = batch
@@ -1258,6 +1261,9 @@ class Scheduler(
         self,
         recv_req: TokenizedGenerateReqInput,
     ):
+        if self._activate_imported_decode(recv_req):
+            return
+
         # Create a new request
         if (
             recv_req.session_params is None
@@ -2773,32 +2779,10 @@ class Scheduler(
         req.time_stats.forward_entry_time = time.perf_counter()
         return req
 
-    def _resume_imported_decode(
-        self,
-        restored: List[str],
-        rid_to_view: Dict[str, Dict[str, Any]],
-        rid_device_slots: Dict[str, List[int]],
-    ) -> List[str]:
-        """Rebuild Reqs for *restored* rids and enqueue them decode-ready.
-
-        TODO(agent): cluster-validate. Reuses ``ScheduleBatch.prepare_for_decode``
-        to build the decode tensors and merges into ``running_batch``; the next
-        event-loop iteration runs a normal decode step. Verify the first-step
-        token / seq_len alignment against an un-suspended baseline on GPU before
-        enabling in production.
-        """
-        reqs: List[Req] = []
-        resumed: List[str] = []
-        for rid in restored:
-            view = rid_to_view.get(rid)
-            slots = rid_device_slots.get(rid)
-            if view is None or not slots:
-                continue
-            reqs.append(self._rebuild_req_from_view(rid, view, slots))
-            resumed.append(rid)
-
+    def _enqueue_imported_decode_reqs(self, reqs: List[Req]):
+        """Merge activated imported requests into the normal decode batch."""
         if not reqs:
-            return []
+            return
 
         batch = ScheduleBatch.init_new(
             reqs,
@@ -2806,12 +2790,10 @@ class Scheduler(
             self.token_to_kv_pool_allocator,
             self.tree_cache,
             self.model_config,
-            False,  # overlap resume out of P0; update_running_batch calls prepare_for_decode
+            False,
             self.spec_algorithm,
         )
-        # Seed decode tensors; do NOT call prepare_for_decode here — update_running_batch
-        # will call it once before the first decode step. A second call would set
-        # input_ids=None because output_ids was already cleared.
+        # update_running_batch prepares decode tensors exactly once.
         device = self.token_to_kv_pool_allocator.device
         seq_lens = [r.kv_committed_len for r in reqs]
         batch.forward_mode = ForwardMode.DECODE
@@ -2842,6 +2824,86 @@ class Scheduler(
             self.running_batch = batch
         else:
             self.running_batch.merge_batch(batch)
+
+    def _self_check_during_idle_if_safe(self):
+        """Do not flag staged imported KV as an allocator leak."""
+        if self._tempo_pending_imported_reqs:
+            return
+        self.self_check_during_idle()
+
+    def _activate_imported_decode(self, recv_req: TokenizedGenerateReqInput) -> bool:
+        """Activate staged KV only after TokenizerManager registers the RID."""
+        req = self._tempo_pending_imported_reqs.pop(recv_req.rid, None)
+        if req is None:
+            return False
+
+        imported_ids = list(req.origin_input_ids) + list(req.output_ids)
+        if list(recv_req.input_ids) != imported_ids:
+            release_kv_cache(req, self.tree_cache, is_insert=False)
+            logger.error(
+                "TEMPO imported request input mismatch; released imported KV and "
+                "falling back to a normal request. rid=%s imported_len=%d request_len=%d",
+                recv_req.rid,
+                len(imported_ids),
+                len(recv_req.input_ids),
+            )
+            return False
+
+        # The continuation request is authoritative for its remaining-token
+        # budget and response transport fields.
+        req.sampling_params = recv_req.sampling_params
+        req.return_logprob = recv_req.return_logprob
+        req.top_logprobs_num = recv_req.top_logprobs_num
+        req.token_ids_logprob = recv_req.token_ids_logprob
+        req.stream = recv_req.stream
+        req.lora_id = recv_req.lora_id
+        req.http_worker_ipc = recv_req.http_worker_ipc
+        req.priority = recv_req.priority
+        self.init_req_max_new_tokens(req)
+        req.sampling_params.max_new_tokens = min(
+            req.sampling_params.max_new_tokens,
+            self.max_req_len - len(imported_ids) - 1,
+        )
+        self._enqueue_imported_decode_reqs([req])
+        logger.info(
+            "Activated staged TEMPO imported decode after request registration. "
+            "rid=%s remaining_max_new_tokens=%s",
+            recv_req.rid,
+            req.sampling_params.max_new_tokens,
+        )
+        return True
+
+    def _resume_imported_decode(
+        self,
+        restored: List[str],
+        rid_to_view: Dict[str, Dict[str, Any]],
+        rid_device_slots: Dict[str, List[int]],
+    ) -> List[str]:
+        """Stage restored Reqs until their registered HTTP requests arrive.
+
+        Import is initiated before TailConsumer submits the continuation generate
+        call. This barrier lets TokenizerManager create ``rid_to_state`` first;
+        the normal scheduler request then activates the imported Req exactly once.
+        """
+        resumed: List[str] = []
+        for rid in restored:
+            view = rid_to_view.get(rid)
+            slots = rid_device_slots.get(rid)
+            if view is None or not slots:
+                continue
+            old_req = self._tempo_pending_imported_reqs.pop(rid, None)
+            if old_req is not None:
+                release_kv_cache(old_req, self.tree_cache, is_insert=False)
+                logger.warning("Replaced stale staged TEMPO import. rid=%s", rid)
+            req = self._rebuild_req_from_view(rid, view, slots)
+            self._tempo_pending_imported_reqs[rid] = req
+            resumed.append(rid)
+
+        if resumed:
+            logger.info(
+                "Staged %d TEMPO imported decode requests pending registration",
+                len(resumed),
+            )
         return resumed
 
     def clear_hicache_storage_wrapped(self, recv_req: ClearHiCacheReqInput):
@@ -2857,6 +2919,7 @@ class Scheduler(
     def _is_no_request(self):
         no_request = (
             len(self.waiting_queue) == 0
+            and len(self._tempo_pending_imported_reqs) == 0
             and self.running_batch.is_empty()
             and (self.last_batch is None or self.last_batch.is_empty())
             and (self.cur_batch is None or self.cur_batch.is_empty())
@@ -3043,6 +3106,18 @@ class Scheduler(
         return RpcReqOutput(success, "" if not exec else str(exec))
 
     def abort_request(self, recv_req: AbortReq):
+        # Staged imports already own request-pool and KV slots even though they
+        # are not runnable until the continuation request activates them.
+        pending_rids = [
+            rid
+            for rid in self._tempo_pending_imported_reqs
+            if recv_req.abort_all or rid.startswith(recv_req.rid)
+        ]
+        for rid in pending_rids:
+            req = self._tempo_pending_imported_reqs.pop(rid)
+            release_kv_cache(req, self.tree_cache, is_insert=False)
+            logger.debug("Abort staged TEMPO imported request. rid=%s", rid)
+
         # Delete requests in the waiting queue
         to_del = []
         for i, req in enumerate(self.waiting_queue):
