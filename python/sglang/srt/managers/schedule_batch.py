@@ -1786,8 +1786,17 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.top_logprobs_nums = [0] * len(self.reqs) + other.top_logprobs_nums
             self.token_ids_logprobs = [None] * len(self.reqs) + other.token_ids_logprobs
         self.reqs.extend(other.reqs)
+        # TEMPO P4-3A: an imported resume batch can omit multimodal metadata
+        # while ordinary tail generation is still resident. Keep the merged
+        # arrays aligned instead of calling list.extend(None).
         if self.multimodal_inputs is not None:
-            self.multimodal_inputs.extend(other.multimodal_inputs)
+            other_mm = other.multimodal_inputs
+            if other_mm is None:
+                other_mm = [None] * len(other.reqs)
+            self.multimodal_inputs.extend(other_mm)
+        elif other.multimodal_inputs is not None:
+            n_pre = len(self.reqs) - len(other.reqs)
+            self.multimodal_inputs = [None] * n_pre + list(other.multimodal_inputs)
 
         self.return_logprob |= other.return_logprob
         self.has_stream |= other.has_stream

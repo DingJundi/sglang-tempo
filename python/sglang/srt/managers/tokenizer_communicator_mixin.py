@@ -63,6 +63,8 @@ from sglang.srt.managers.io_struct import (
     SetInternalStateReqOutput,
     SlowDownReqInput,
     SlowDownReqOutput,
+    TempoOccupancyReqInput,
+    TempoOccupancyReqOutput,
     UnloadLoRAAdapterReqInput,
     UnloadLoRAAdapterReqOutput,
     UpdateWeightsFromDistributedReqInput,
@@ -193,6 +195,9 @@ class TokenizerCommunicatorMixin:
         self.flush_cache_communicator = _Communicator(
             self.send_to_scheduler, server_args.dp_size
         )
+        self.tempo_occupancy_communicator = _Communicator(
+            self.send_to_scheduler, server_args.dp_size
+        )
         # TEMPO phase 5.2: collective KV snapshot export (DP fan-out, one output per rank).
         self.export_kv_snapshot_communicator = _Communicator(
             self.send_to_scheduler, server_args.dp_size
@@ -281,6 +286,10 @@ class TokenizerCommunicatorMixin:
                     self.flush_cache_communicator.handle_recv,
                 ),
                 (
+                    TempoOccupancyReqOutput,
+                    self.tempo_occupancy_communicator.handle_recv,
+                ),
+                (
                     ExportKVSnapshotReqOutput,
                     self.export_kv_snapshot_communicator.handle_recv,
                 ),
@@ -317,6 +326,15 @@ class TokenizerCommunicatorMixin:
 
     async def flush_cache(self: TokenizerManager) -> FlushCacheReqOutput:
         return (await self.flush_cache_communicator(FlushCacheReqInput()))[0]
+
+    async def tempo_occupancy(
+        self: TokenizerManager, *, reset: bool = False
+    ) -> TempoOccupancyReqOutput:
+        return (
+            await self.tempo_occupancy_communicator(
+                TempoOccupancyReqInput(reset=bool(reset))
+            )
+        )[0]
 
     async def export_kv_snapshot(
         self: TokenizerManager, obj: ExportKVSnapshotReqInput

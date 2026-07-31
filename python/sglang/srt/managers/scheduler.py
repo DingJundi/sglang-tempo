@@ -108,6 +108,8 @@ from sglang.srt.managers.io_struct import (
     SetInternalStateReqOutput,
     SlowDownReqInput,
     SlowDownReqOutput,
+    TempoOccupancyReqInput,
+    TempoOccupancyReqOutput,
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
     UnloadLoRAAdapterReqInput,
@@ -463,6 +465,22 @@ class Scheduler(
         # Imported Reqs own KV/request-pool slots, but decode must wait until
         # TokenizerManager registers the matching HTTP request state.
         self._tempo_pending_imported_reqs: Dict[str, Req] = {}
+        # TEMPO P4-1: cache the most recently imported capsule on CPU. Rolling
+        # restore must not reload and concatenate the same shard for every wave.
+        self._tempo_kv_snapshot_cache: Optional[Dict[str, Any]] = None
+        self._tempo_kv_import_call_index: int = 0
+        # TEMPO P4-0/P4-11: both time integrals and an instantaneous scheduler
+        # snapshot. The latter is the source of truth for tail admission.
+        self._tempo_occupancy = {
+            "running_request_slot_seconds": 0.0,
+            "waiting_request_slot_seconds": 0.0,
+            "available_request_slot_seconds": 0.0,
+            "prefill_request_slot_seconds": 0.0,
+            "decode_request_slot_seconds": 0.0,
+            "max_running_requests_observed": 0,
+            "max_waiting_requests_observed": 0,
+            "last_tick_mono": time.perf_counter(),
+        }
         # The current forward batch
         self.cur_batch: Optional[ScheduleBatch] = None
         # The current split prefill batch
@@ -574,6 +592,7 @@ class Scheduler(
                 (BatchTokenizedGenerateReqInput, self.handle_batch_generate_request),
                 (BatchTokenizedEmbeddingReqInput, self.handle_batch_embedding_request),
                 (FlushCacheReqInput, self.flush_cache_wrapped),
+                (TempoOccupancyReqInput, self.tempo_occupancy_wrapped),
                 (ExportKVSnapshotReqInput, self.export_kv_snapshot),
                 (ImportKVSnapshotReqInput, self.import_kv_snapshot),
                 (ClearHiCacheReqInput, self.clear_hicache_storage_wrapped),
@@ -1021,6 +1040,7 @@ class Scheduler(
                 # When the server is idle, do self-check and re-init some states
                 self._self_check_during_idle_if_safe()
 
+            self._tempo_tick_request_occupancy()
             self.last_batch = batch
 
     @DynamicGradMode()
@@ -1049,6 +1069,7 @@ class Scheduler(
                 self._self_check_during_idle_if_safe()
 
             self.launch_batch_sample_if_needed(batch_result)
+            self._tempo_tick_request_occupancy()
             self.last_batch = batch
 
             if envs.SGLANG_ENABLE_RUNTIME_MEM_LEAK_CHECK.get():
@@ -2567,37 +2588,136 @@ class Scheduler(
                 errors=errors,
             )
 
-        # --- Read kv_shard (P0: full load, subset indexing) ---
+        # --- Read kv_shard with a one-capsule CPU cache (TEMPO P4-1) ---
+        # Rolling refill imports the same capsule in several small waves. Loading
+        # and concatenating the complete shard on every wave was both incorrect
+        # for performance accounting and a major source of tail latency.
         torch.cuda.synchronize()
+        self._tempo_kv_import_call_index = (
+            int(getattr(self, "_tempo_kv_import_call_index", 0)) + 1
+        )
+        import_call_index = int(self._tempo_kv_import_call_index)
         try:
-            full_kv_cpu = torch.load(kv_shard_path, map_location="cpu")
-        except Exception as e:  # noqa: BLE001
-            return _fail("artifact_missing", f"torch.load failed: {e}")
+            st = os.stat(kv_shard_path)
+            snapshot_file_bytes = int(st.st_size)
+            cache_key = (
+                str(header.get("snapshot_id") or ""),
+                os.path.abspath(kv_shard_path),
+                int(st.st_size),
+                int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))),
+            )
+        except OSError as e:  # noqa: BLE001
+            return _fail("artifact_missing", f"stat kv_shard failed: {e}")
 
-        # full_kv_cpu is [layer][chunk][k|v], aligned with slot_union order (see export
-        # get_cpu_copy). P0 simplification: require cpu_offloading_chunk_size >=
-        # len(slot_union) (single chunk); otherwise subset addressing needs chunk
-        # reassembly (future work).
-        sorted_subset = sorted(subset_snapshot_slots)
-        snapshot_idx_to_subset_pos = {s: i for i, s in enumerate(sorted_subset)}
+        cache = getattr(self, "_tempo_kv_snapshot_cache", None)
+        cache_hit = (
+            isinstance(cache, dict)
+            and cache.get("key") == cache_key
+            and cache.get("layers") is not None
+        )
+        snapshot_torch_load_seconds = 0.0
+        snapshot_reformat_seconds = 0.0
+        if not cache_hit:
+            if cache is not None:
+                self._tempo_clear_kv_snapshot_cache(reason="snapshot_switch")
+            try:
+                t_load = time.perf_counter()
+                full_kv_cpu = torch.load(kv_shard_path, map_location="cpu")
+                snapshot_torch_load_seconds = time.perf_counter() - t_load
+            except Exception as e:  # noqa: BLE001
+                self._tempo_clear_kv_snapshot_cache(reason="torch_load_failed")
+                return _fail("artifact_missing", f"torch.load failed: {e}")
 
-        def _slice_subset(kv_cpu, subset_idx: List[int]):
-            """Slice rows at subset_idx from full host KV (slot_union order)."""
-            idx_tensor = torch.tensor(subset_idx, dtype=torch.long)
+            t_reformat = time.perf_counter()
+            layers: List[Tuple[torch.Tensor, torch.Tensor]] = []
+            cpu_bytes_est = 0
+            try:
+                for layer in full_kv_cpu:
+                    k_rows = torch.cat([chunk[0] for chunk in layer], dim=0)
+                    v_rows = torch.cat([chunk[1] for chunk in layer], dim=0)
+                    layers.append((k_rows, v_rows))
+                    cpu_bytes_est += int(k_rows.numel() * k_rows.element_size())
+                    cpu_bytes_est += int(v_rows.numel() * v_rows.element_size())
+            except Exception as e:  # noqa: BLE001
+                self._tempo_clear_kv_snapshot_cache(reason="reformat_failed")
+                return _fail("import_internal", f"reformat_once failed: {e}")
+            snapshot_reformat_seconds = time.perf_counter() - t_reformat
+            del full_kv_cpu
+            self._tempo_kv_snapshot_cache = {
+                "key": cache_key,
+                "layers": layers,
+                "cpu_bytes_est": cpu_bytes_est,
+                "snapshot_file_bytes": snapshot_file_bytes,
+                "load_seconds": snapshot_torch_load_seconds,
+                "reformat_seconds": snapshot_reformat_seconds,
+            }
+            cache = self._tempo_kv_snapshot_cache
+        else:
+            layers = cache["layers"]
+            snapshot_file_bytes = int(
+                cache.get("snapshot_file_bytes", snapshot_file_bytes)
+            )
+
+        # View slot ids are absolute rows in the concatenated snapshot layout.
+        snapshot_slot_count = int(
+            header.get("snapshot_slot_count")
+            or (int(layers[0][0].shape[0]) if layers else 0)
+        )
+        try:
+            source_rows = int(layers[0][0].shape[0]) if layers else 0
+            if source_rows > 0:
+                snapshot_slot_count = source_rows
+        except Exception:  # noqa: BLE001
+            pass
+
+        kv_cache = getattr(kv_allocator, "_kvcache", None)
+        chunk_size = int(
+            getattr(kv_cache, "cpu_offloading_chunk_size", 8192) or 8192
+        )
+        if chunk_size <= 0:
+            return _fail("unsupported_config", f"invalid cpu_offloading_chunk_size={chunk_size}")
+
+        def _validate_full_positions(positions: List[int], *, rid: str) -> None:
+            seen: set[int] = set()
+            for x in positions:
+                if x < 0 or x >= snapshot_slot_count:
+                    raise ValueError(
+                        f"invalid_snapshot_index rid={rid} row={x} "
+                        f"snapshot_slot_count={snapshot_slot_count}"
+                    )
+                if x in seen:
+                    raise ValueError(
+                        f"duplicate_snapshot_index rid={rid} row={x}"
+                    )
+                seen.add(x)
+
+        def _slice_absolute_and_rechunk(full_positions: List[int]):
+            """Select absolute rows from cached layers and re-chunk for H2D."""
+            idx_tensor = torch.tensor(full_positions, dtype=torch.long)
             sliced = []
-            for layer in kv_cpu:
-                # layer: list of [k_chunk, v_chunk]; P0 assumes a single chunk
-                k_parts = torch.cat([c[0] for c in layer], dim=0)
-                v_parts = torch.cat([c[1] for c in layer], dim=0)
-                k_sub = k_parts.index_select(0, idx_tensor)
-                v_sub = v_parts.index_select(0, idx_tensor)
-                sliced.append([[k_sub, v_sub]])
+            for k_parts, v_parts in layers:
+                if k_parts.shape[0] != snapshot_slot_count or v_parts.shape[0] != snapshot_slot_count:
+                    raise ValueError(
+                        f"kv_shape_mismatch layer_rows={k_parts.shape[0]}/"
+                        f"{v_parts.shape[0]} expected={snapshot_slot_count}"
+                    )
+                k_sel = k_parts.index_select(0, idx_tensor)
+                v_sel = v_parts.index_select(0, idx_tensor)
+                chunks = []
+                for start in range(0, len(full_positions), chunk_size):
+                    end = min(start + chunk_size, len(full_positions))
+                    chunks.append([k_sel[start:end], v_sel[start:end]])
+                sliced.append(chunks)
             return sliced
 
         # --- Allocate device slots per rid and H2D ---
         restored: List[str] = []
         rid_device_slots: Dict[str, List[int]] = {}
         num_slots_loaded = 0
+        selected_slice_seconds = 0.0
+        h2d_seconds = 0.0
+        resume_enqueue_seconds = 0.0
+        cache_eviction_reason = None if cache_hit else "cold_load"
 
         # retry_smaller: import in descending order by slot count
         order = list(rid_to_view.keys())
@@ -2608,15 +2728,28 @@ class Scheduler(
             )
 
         allocated_for_rollback: List[torch.Tensor] = []
+
+        def _rollback_and_clear(reason: str) -> None:
+            for slots in allocated_for_rollback:
+                try:
+                    kv_allocator.free(slots)
+                except Exception:  # noqa: BLE001
+                    logger.error(
+                        "rollback free failed after %s", reason, exc_info=True
+                    )
+            torch.cuda.synchronize()
+            self._tempo_clear_kv_snapshot_cache(reason=reason)
+
         try:
             for rid in order:
                 view = rid_to_view[rid]
-                snap_slots = view.get("snapshot_slot_ids", [])
+                snap_slots = [int(x) for x in view.get("snapshot_slot_ids", [])]
                 need = len(snap_slots)
                 if need == 0:
                     restored.append(rid)
                     rid_device_slots[rid] = []
                     continue
+                _validate_full_positions(snap_slots, rid=rid)
                 new_slots = kv_allocator.alloc(need)
                 if new_slots is None:
                     if on_oom == "fail":
@@ -2624,19 +2757,32 @@ class Scheduler(
                     skipped.append({"rid": rid, "reason": "oom"})
                     continue
                 allocated_for_rollback.append(new_slots)
-                # Row positions of this rid within the subset tensor
-                subset_pos = [snapshot_idx_to_subset_pos[s] for s in snap_slots]
-                kv_slice = _slice_subset(full_kv_cpu, subset_pos)
+                t_slice = time.perf_counter()
+                kv_slice = _slice_absolute_and_rechunk(snap_slots)
+                selected_slice_seconds += time.perf_counter() - t_slice
+                t_h2d = time.perf_counter()
                 kv_allocator.load_cpu_copy(kv_slice, new_slots)
+                torch.cuda.synchronize()
+                h2d_seconds += time.perf_counter() - t_h2d
                 rid_device_slots[rid] = new_slots.cpu().tolist()
                 restored.append(rid)
                 num_slots_loaded += need
         except MemoryError as e:
-            # on_oom=fail: roll back allocated slots to avoid partial import state
-            for slots in allocated_for_rollback:
-                kv_allocator.free(slots)
-            torch.cuda.synchronize()
+            _rollback_and_clear("oom")
             return _fail("oom", str(e))
+        except ValueError as e:
+            _rollback_and_clear("import_value_error")
+            msg = str(e)
+            code = "import_internal"
+            if "invalid_snapshot_index" in msg or "duplicate_snapshot_index" in msg:
+                code = "invalid_snapshot_index"
+            elif "kv_shape_mismatch" in msg:
+                code = "kv_shape_mismatch"
+            return _fail(code, msg)
+        except Exception as e:  # noqa: BLE001
+            _rollback_and_clear("import_internal")
+            logger.error("import_kv_snapshot internal error", exc_info=True)
+            return _fail("import_internal", str(e))
 
         torch.cuda.synchronize()
 
@@ -2644,9 +2790,11 @@ class Scheduler(
         resumed: List[str] = []
         if recv_req.resume_decode and restored:
             try:
+                t_resume = time.perf_counter()
                 resumed = self._resume_imported_decode(
                     restored, rid_to_view, rid_device_slots
                 )
+                resume_enqueue_seconds = time.perf_counter() - t_resume
             except Exception as e:  # noqa: BLE001
                 # Resume is best-effort; KV import already succeeded. Surface the
                 # error but do not fail the whole import.
@@ -2655,15 +2803,26 @@ class Scheduler(
                 )
                 logger.error("resume_imported_decode failed", exc_info=True)
 
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        total_import_seconds = time.perf_counter() - t0
+        elapsed_ms = total_import_seconds * 1000.0
+        cache_obj = getattr(self, "_tempo_kv_snapshot_cache", None) or {}
+        cpu_cache_bytes = int(cache_obj.get("cpu_bytes_est", 0) or 0)
         logger.info(
             "import_kv_snapshot done: restored=%d skipped=%d resumed=%d "
-            "slots=%d elapsed_ms=%.1f",
+            "slots=%d cache_hit=%s call_index=%d elapsed_ms=%.1f "
+            "torch_load=%.3fs reformat=%.3fs slice=%.3fs h2d=%.3fs resume=%.3fs",
             len(restored),
             len(skipped),
             len(resumed),
             num_slots_loaded,
+            cache_hit,
+            import_call_index,
             elapsed_ms,
+            snapshot_torch_load_seconds,
+            snapshot_reformat_seconds,
+            selected_slice_seconds,
+            h2d_seconds,
+            resume_enqueue_seconds,
         )
         return ImportKVSnapshotReqOutput(
             success=True,
@@ -2676,6 +2835,21 @@ class Scheduler(
             stats={
                 "elapsed_ms": round(elapsed_ms, 2),
                 "num_slots_loaded": num_slots_loaded,
+                "cache_hit": bool(cache_hit),
+                "snapshot_id": str(header.get("snapshot_id") or ""),
+                "import_call_index": import_call_index,
+                "snapshot_file_bytes": int(snapshot_file_bytes),
+                "requested_rid_count": int(len(selected_rids)),
+                "snapshot_torch_load_seconds": round(
+                    snapshot_torch_load_seconds, 6
+                ),
+                "snapshot_reformat_seconds": round(snapshot_reformat_seconds, 6),
+                "selected_slice_seconds": round(selected_slice_seconds, 6),
+                "h2d_seconds": round(h2d_seconds, 6),
+                "resume_enqueue_seconds": round(resume_enqueue_seconds, 6),
+                "total_import_seconds": round(total_import_seconds, 6),
+                "cpu_cache_bytes": cpu_cache_bytes,
+                "cache_eviction_reason": cache_eviction_reason,
             },
             errors=errors,
         )
@@ -2738,6 +2912,10 @@ class Scheduler(
             stream=False,
             eos_token_ids=self.model_config.hf_eos_token_id,
             vocab_size=self.model_config.vocab_size,
+            # Imported continuation is the restore lane. This tag is used only
+            # for TEMPO occupancy accounting unless priority scheduling is
+            # explicitly enabled in SGLang.
+            priority=0,
             extra_key=view.get("extra_key"),
         )
         req.tokenizer = self.tokenizer
@@ -2819,6 +2997,12 @@ class Scheduler(
         else:
             batch.top_logprobs_nums = None
             batch.token_ids_logprobs = None
+
+        # TEMPO P4-3A: keep metadata aligned when a resume decode batch is
+        # merged into concurrently running ordinary tail generation.
+        batch.multimodal_inputs = [
+            getattr(req, "multimodal_inputs", None) for req in reqs
+        ]
 
         if self.running_batch.is_empty():
             self.running_batch = batch
@@ -2938,8 +3122,153 @@ class Scheduler(
             )
         return no_request
 
+    def _tempo_tick_request_occupancy(self) -> None:
+        """Accumulate request-slot time and retain instantaneous high-water marks."""
+        occ = getattr(self, "_tempo_occupancy", None)
+        if not isinstance(occ, dict):
+            return
+        now = time.perf_counter()
+        dt = max(0.0, now - float(occ.get("last_tick_mono", now)))
+        occ["last_tick_mono"] = now
+        running = len(getattr(getattr(self, "running_batch", None), "reqs", []) or [])
+        waiting = len(getattr(self, "waiting_queue", []) or [])
+        running_reqs = list(
+            getattr(getattr(self, "running_batch", None), "reqs", []) or []
+        )
+        waiting_reqs = list(getattr(self, "waiting_queue", []) or [])
+        all_reqs = running_reqs + waiting_reqs
+        idle_requests = sum(
+            1 for req in all_reqs if getattr(req, "priority", None) == 10
+        )
+        restore_requests = sum(
+            1 for req in all_reqs if getattr(req, "priority", None) == 0
+        )
+        unclassified_requests = max(
+            0, len(all_reqs) - idle_requests - restore_requests
+        )
+        max_running = int(getattr(self, "max_running_requests", 0) or 0)
+        if max_running <= 0:
+            max_running = max(running + waiting, 1)
+        available = max(0, max_running - running)
+        prefill = 0
+        decode = running
+        cur = getattr(self, "cur_batch", None)
+        if cur is not None:
+            try:
+                if "extend" in str(getattr(cur, "forward_mode", "")).lower():
+                    prefill = len(getattr(cur, "reqs", []) or [])
+                    decode = max(0, running - prefill)
+            except Exception:  # noqa: BLE001
+                pass
+        if dt > 0.0:
+            occ["running_request_slot_seconds"] += running * dt
+            occ["waiting_request_slot_seconds"] += waiting * dt
+            occ["available_request_slot_seconds"] += available * dt
+            occ["prefill_request_slot_seconds"] += prefill * dt
+            occ["decode_request_slot_seconds"] += decode * dt
+        occ["max_running_requests_observed"] = max(
+            int(occ.get("max_running_requests_observed", 0) or 0), running
+        )
+        occ["max_waiting_requests_observed"] = max(
+            int(occ.get("max_waiting_requests_observed", 0) or 0), waiting
+        )
+
+    def _tempo_occupancy_snapshot(self, *, reset: bool = False) -> Dict[str, float]:
+        """Return integrals plus current queue state used by tail admission."""
+        self._tempo_tick_request_occupancy()
+        occ = getattr(self, "_tempo_occupancy", {}) or {}
+        running = len(getattr(getattr(self, "running_batch", None), "reqs", []) or [])
+        waiting = len(getattr(self, "waiting_queue", []) or [])
+        all_reqs = list(
+            getattr(getattr(self, "running_batch", None), "reqs", []) or []
+        ) + list(getattr(self, "waiting_queue", []) or [])
+        idle_requests = sum(
+            1 for req in all_reqs if getattr(req, "priority", None) == 10
+        )
+        restore_requests = sum(
+            1 for req in all_reqs if getattr(req, "priority", None) == 0
+        )
+        unclassified_requests = max(
+            0, len(all_reqs) - idle_requests - restore_requests
+        )
+        max_running = int(getattr(self, "max_running_requests", 0) or 0)
+        if max_running <= 0:
+            max_running = max(running + waiting, 1)
+        out = {
+            "running_request_slot_seconds": float(
+                occ.get("running_request_slot_seconds", 0.0)
+            ),
+            "waiting_request_slot_seconds": float(
+                occ.get("waiting_request_slot_seconds", 0.0)
+            ),
+            "available_request_slot_seconds": float(
+                occ.get("available_request_slot_seconds", 0.0)
+            ),
+            "prefill_request_slot_seconds": float(
+                occ.get("prefill_request_slot_seconds", 0.0)
+            ),
+            "decode_request_slot_seconds": float(
+                occ.get("decode_request_slot_seconds", 0.0)
+            ),
+            "max_running_requests_observed": float(
+                occ.get("max_running_requests_observed", 0) or 0
+            ),
+            "max_waiting_requests_observed": float(
+                occ.get("max_waiting_requests_observed", 0) or 0
+            ),
+            "current_running_requests": float(running),
+            "current_waiting_requests": float(waiting),
+            "current_pending_requests": float(running + waiting),
+            "current_tail_idle_requests": float(idle_requests),
+            "current_tail_restore_requests": float(restore_requests),
+            "current_unclassified_requests": float(unclassified_requests),
+            "max_running_requests": float(max_running),
+            # Do not create a client-side queue: a waiting request consumes the
+            # next physical admission opportunity even though it has no KV slot.
+            "current_available_request_slots": float(
+                max(0, max_running - running - waiting)
+            ),
+        }
+        if reset and isinstance(occ, dict):
+            for key in (
+                "running_request_slot_seconds",
+                "waiting_request_slot_seconds",
+                "available_request_slot_seconds",
+                "prefill_request_slot_seconds",
+                "decode_request_slot_seconds",
+            ):
+                occ[key] = 0.0
+            occ["max_running_requests_observed"] = 0
+            occ["max_waiting_requests_observed"] = 0
+            occ["last_tick_mono"] = time.perf_counter()
+        return out
+
+    def tempo_occupancy_wrapped(self, recv_req: TempoOccupancyReqInput):
+        stats = self._tempo_occupancy_snapshot(
+            reset=bool(getattr(recv_req, "reset", False))
+        )
+        return TempoOccupancyReqOutput(success=True, stats=stats)
+
+    def _tempo_clear_kv_snapshot_cache(
+        self, *, reason: str = "explicit"
+    ) -> Dict[str, Any]:
+        cache = getattr(self, "_tempo_kv_snapshot_cache", None)
+        bytes_before = (
+            int(cache.get("cpu_bytes_est", 0) or 0)
+            if isinstance(cache, dict)
+            else 0
+        )
+        self._tempo_kv_snapshot_cache = None
+        logger.info(
+            "tempo kv snapshot cache cleared reason=%s bytes_before=%d",
+            reason,
+            bytes_before,
+        )
+        return {"cleared": True, "reason": reason, "bytes_before": bytes_before}
+
     def flush_cache(self):
         """Flush the memory pool and cache."""
+        self._tempo_clear_kv_snapshot_cache(reason="flush_cache")
         if self._is_no_request():
             self.cur_batch = None
             self.last_batch = None

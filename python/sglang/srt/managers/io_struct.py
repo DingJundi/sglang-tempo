@@ -1065,6 +1065,19 @@ class FlushCacheReqOutput(BaseReq):
 
 
 @dataclass
+class TempoOccupancyReqInput(BaseReq):
+    """TEMPO-only request for scheduler occupancy telemetry."""
+
+    reset: bool = False
+
+
+@dataclass
+class TempoOccupancyReqOutput(BaseReq):
+    success: bool
+    stats: Dict[str, float] = field(default_factory=dict)
+
+
+@dataclass
 class ExportKVSnapshotReqInput(BaseReq):
     """TEMPO phase 5.2: export a collective KV cache snapshot.
 

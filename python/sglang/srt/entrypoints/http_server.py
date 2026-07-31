@@ -628,6 +628,32 @@ async def flush_cache():
     )
 
 
+@app.api_route("/tempo_occupancy", methods=["GET", "POST"])
+async def tempo_occupancy(request: Request):
+    """Return TEMPO request-slot integrals and current scheduler occupancy."""
+    reset = False
+    try:
+        if request.method == "POST":
+            body = await request.json()
+            reset = bool((body or {}).get("reset", False))
+        else:
+            reset = str(request.query_params.get("reset", "0")).lower() in {
+                "1",
+                "true",
+                "yes",
+            }
+    except Exception:  # noqa: BLE001
+        reset = False
+    ret = await _global_state.tokenizer_manager.tempo_occupancy(reset=reset)
+    return ORJSONResponse(
+        content={
+            "status": "ok" if getattr(ret, "success", True) else "error",
+            "stats": getattr(ret, "stats", {}) or {},
+        },
+        status_code=200,
+    )
+
+
 @app.api_route("/clear_hicache_storage_backend", methods=["GET", "POST"])
 async def clear_hicache_storage_backend():
     """Clear the hierarchical cache storage backend."""
